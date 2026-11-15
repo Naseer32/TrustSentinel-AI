@@ -195,3 +195,46 @@ for _n, _v in dict(gl=gl, Address=Address, u256=u256, u64=u64, bigint=bigint, Tr
     setattr(_mod, _n, _v)
 _mod.__all__ = ["gl", "Address", "u256", "u64", "bigint", "TreeMap", "DynArray", "allow_storage"]
 sys.modules["genlayer"] = _mod
+
+
+# ---- Updated for the real SDK layout: import genlayer as gl / genlayer.types / genlayer.storage ----
+class _Lazy:
+    pass
+
+
+class _Resp:
+    def __init__(self, status, body):
+        self.status = status
+        self.status_code = status
+        self.body = body
+
+
+gl.nondet.Lazy = _Lazy
+gl.vm.run_nondet = _run_nondet_unsafe
+gl.contract = types.SimpleNamespace(Contract=Contract)
+gl.storage = types.SimpleNamespace(allow=allow_storage, TreeMap=TreeMap, DynArray=DynArray)
+
+_pkg = types.ModuleType("genlayer")
+_pkg.__path__ = []
+for _n in ("contract", "public", "message", "nondet", "vm"):
+    setattr(_pkg, _n, getattr(gl, _n))
+for _n, _v in dict(Address=Address, u256=u256, u64=u64, bigint=bigint).items():
+    setattr(_pkg, _n, _v)
+_pkg.__all__ = ["Address", "u256", "u64", "bigint"]
+
+_types_mod = types.ModuleType("genlayer.types")
+for _n, _v in dict(Address=Address, u256=u256, u64=u64, bigint=bigint).items():
+    setattr(_types_mod, _n, _v)
+_types_mod.__all__ = ["Address", "u256", "u64", "bigint"]
+
+_storage_mod = types.ModuleType("genlayer.storage")
+_storage_mod.TreeMap = TreeMap
+_storage_mod.DynArray = DynArray
+_storage_mod.allow = allow_storage
+_storage_mod.__all__ = ["TreeMap", "DynArray", "allow"]
+
+_pkg.types = _types_mod
+_pkg.storage = _storage_mod
+sys.modules["genlayer"] = _pkg
+sys.modules["genlayer.types"] = _types_mod
+sys.modules["genlayer.storage"] = _storage_mod

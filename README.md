@@ -12,8 +12,8 @@ records an auditable verdict. A React frontend reads and submits claims.
 >   `VERIFIED` with a quote copied from the page.
 > * **Not yet tested live:** `submit_attested_evidence`, `mark_expired`, owner/collector/pause functions.
 > * **Not deployed to Bradbury or any other testnet.**
-> * The Python unit tests in `tests/` were written against a mock SDK **before** the contract was adapted
->   to the real SDK (see below). They have not been re-run since, and the mock may need updating.
+> * 78 Python unit tests pass, but only against a **mock** SDK (`tests/mock_genlayer.py`), which was updated
+>   to match the real SDK layout. The mock cannot prove behaviour on a real network.
 
 ## Frontend
 `frontend/` (React + Vite) is live at https://trust-sentinel-ai.vercel.app and points at the contract above
@@ -84,8 +84,8 @@ Chains: ethereum, bsc, polygon, arbitrum, optimism, base, avalanche (0x + 40 hex
 python3 -m unittest discover -s tests -v     # Python 3.10+, no packages needed
 cd frontend && node --test src/lib/lib.test.js   # frontend helpers: 9 tests pass
 ```
-The Python tests use a mock SDK and cannot prove the contract loads on real GenVM. They predate the SDK
-changes listed above and need to be re-run and, if needed, updated.
+The Python tests (78) use a mock SDK that mirrors the real SDK layout listed above. They cannot prove the
+contract loads or behaves the same on real GenVM; the live checks above did that for the tested methods.
 
 ## Limits
 Only eight claim types; reads what allow-listed pages/collectors say, not chain state; redirects are not inspected;
