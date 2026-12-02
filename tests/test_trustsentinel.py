@@ -36,7 +36,7 @@ def load_contract_module():
 
 
 def page(text):
-    return (200, ("<html><body><h1>Contract report</h1><p>" + text + "</p></body></html>").encode())
+    return (200, ("<html><body><h1>Contract report</h1><p>Ethereum mainnet contract " + ADDR + "</p><p>" + text + "</p></body></html>").encode())
 
 
 def honest_llm(prompt):
@@ -89,7 +89,7 @@ class Base(unittest.TestCase):
 
     def attest(self, cid, facts, observed_at=None, source=URL, who=COLLECTOR):
         ENV.sender = who
-        return self.c.submit_attested_evidence(cid, json.dumps(facts), source,
+        return self.c.submit_attested_evidence(cid, json.dumps(dict({"chain": "ethereum", "subject": ADDR}, **facts)), source,
                                                self.t if observed_at is None else observed_at)
 
     def err(self, code):
@@ -455,7 +455,7 @@ class TestConsensusAndAdversarialLeader(Base):
 
     def good(self, **over):
         d = {"fetch_ok": True, "error": "", "fact_value": "true", "grounded": True,
-             "snippet": "owner_is_zero_address: true"}
+             "snippet": "owner_is_zero_address: true", "bound": True}
         d.update(over)
         return d
 
@@ -527,37 +527,65 @@ class TestConsensusAndAdversarialLeader(Base):
 
 
 class TestAttestedEvidence(Base):
+    # Attestations are not authenticated per claim, so they can never set VERIFIED or FLAGGED.
+    # They must name the claim's exact chain and subject, and are only recorded in the audit trail.
     def setUp(self):
         super().setUp()
         self.submit()
 
-    def test_verified(self):
+    def test_attestation_never_sets_a_verdict(self):
         self.t = T0 + 100
-        self.assertEqual(self.attest(1, {"owner_is_zero_address": True}), "VERIFIED")
+        self.assertEqual(self.attest(1, {"owner_is_zero_address": True}), "UNVERIFIED")
         c = self.claim()
-        self.assertEqual(c["provenance"], "attested")
-        self.assertEqual(c["actor"], str(COLLECTOR))
+        self.assertEqual(c["status"], "UNVERIFIED")
+        self.assertEqual(c["provenance"], "none")
         self.assertEqual(c["observed_at"], self.t)
         self.assertEqual(c["snippet"], "")
 
-    def test_flagged_and_string_values(self):
-        self.assertEqual(self.attest(1, {"owner_is_zero_address": "false", "note": "owner is 0x1234"}), "FLAGGED")
+    def test_attestation_is_recorded_in_the_audit_trail(self):
+        self.attest(1, {"owner_is_zero_address": True})
+        h = self.history()[0]
+        self.assertEqual(h["action"], "attested_evidence_noted")
+        self.assertIn("owner_is_zero_address:true", h["detail"])
+        self.assertEqual(h["actor"], str(COLLECTOR))
 
-    def test_missing_fact_is_unverified(self):
-        self.assertEqual(self.attest(1, {"something_else": True}), "UNVERIFIED")
-        self.assertIn("evidence_fact_missing", self.claim()["indicators"])
+    def test_contradicting_attestation_cannot_flag(self):
+        self.assertEqual(self.attest(1, {"owner_is_zero_address": "false", "note": "owner is 0x1234"}), "UNVERIFIED")
+        self.assertEqual(self.claim()["status"], "UNVERIFIED")
 
-    def test_invalid_fact_is_unverified(self):
+    def test_odd_fact_values_are_only_logged(self):
         for v in ("maybe", "", "1.5", -1, 10 ** 19):
             self.t += 1
             self.assertEqual(self.attest(1, {"owner_is_zero_address": v}), "UNVERIFIED", v)
-        self.assertIn("evidence_fact_invalid", self.claim()["indicators"])
+        self.assertEqual(self.claim()["status"], "UNVERIFIED")
 
-    def test_numeric_rule_via_attestation(self):
+    def test_numeric_attestation_cannot_set_a_verdict(self):
         cid = self.submit(ctype="sell_tax_max_10pct", url="https://etherscan.io/tax")
-        self.assertEqual(self.attest(cid, {"sell_tax_bps": 1000}, source="https://etherscan.io/tax"), "VERIFIED")
+        self.assertEqual(self.attest(cid, {"sell_tax_bps": 1000}, source="https://etherscan.io/tax"), "UNVERIFIED")
         self.t += 1
-        self.assertEqual(self.attest(cid, {"sell_tax_bps": 1001}, source="https://etherscan.io/tax"), "FLAGGED")
+        self.assertEqual(self.attest(cid, {"sell_tax_bps": 1001}, source="https://etherscan.io/tax"), "UNVERIFIED")
+
+    def test_attestation_cannot_change_an_existing_web_verdict(self):
+        self.set_page("Report. owner_is_zero_address: true. End of report.")
+        self.assertEqual(self.verify(), "VERIFIED")
+        self.t += 10
+        self.assertEqual(self.attest(1, {"owner_is_zero_address": False}), "VERIFIED")
+        self.assertEqual(self.claim()["status"], "VERIFIED")
+        self.assertEqual(self.claim()["provenance"], "onchain_web")
+
+    def test_attestation_for_another_subject_is_rejected(self):
+        with self.err("asset_mismatch"):
+            self.attest(1, {"owner_is_zero_address": True, "subject": "0x" + "cd" * 20})
+        self.assertEqual(self.claim()["status"], "UNVERIFIED")
+
+    def test_attestation_for_another_chain_is_rejected(self):
+        with self.err("asset_mismatch"):
+            self.attest(1, {"owner_is_zero_address": True, "chain": "bsc"})
+
+    def test_attestation_without_chain_and_subject_is_rejected(self):
+        ENV.sender = COLLECTOR
+        with self.err("asset_mismatch"):
+            self.c.submit_attested_evidence(1, '{"owner_is_zero_address":true}', URL, self.t)
 
     def test_only_collectors(self):
         for who in (ALICE, BOB, OWNER):
@@ -574,7 +602,7 @@ class TestAttestedEvidence(Base):
             self.attest(1, {"owner_is_zero_address": False}, observed_at=T0 + 500)
         with self.err("stale_attestation"):
             self.attest(1, {"owner_is_zero_address": False}, observed_at=T0 + 499)
-        self.assertEqual(self.attest(1, {"owner_is_zero_address": False}, observed_at=T0 + 501), "FLAGGED")
+        self.assertEqual(self.attest(1, {"owner_is_zero_address": False}, observed_at=T0 + 501), "UNVERIFIED")
 
     def test_observed_at_window_boundaries(self):
         self.t = T0 + 10 * 86400
@@ -583,14 +611,20 @@ class TestAttestedEvidence(Base):
             self.attest(1, {"owner_is_zero_address": True}, observed_at=self.t - age - 1)
         with self.err("future_evidence"):
             self.attest(1, {"owner_is_zero_address": True}, observed_at=self.t + 301)
-        self.assertEqual(self.attest(1, {"owner_is_zero_address": True}, observed_at=self.t - age), "VERIFIED")
-        self.assertEqual(self.attest(1, {"owner_is_zero_address": True}, observed_at=self.t + 300), "VERIFIED")
+        self.assertEqual(self.attest(1, {"owner_is_zero_address": True}, observed_at=self.t - age), "UNVERIFIED")
+        self.assertEqual(self.attest(1, {"owner_is_zero_address": True}, observed_at=self.t + 300), "UNVERIFIED")
 
     def test_exactly_max_facts_accepted(self):
-        facts = {f"k{i}": i for i in range(19)}
+        facts = {f"k{i}": i for i in range(17)}
         facts["owner_is_zero_address"] = True
-        self.assertEqual(len(facts), 20)
-        self.assertEqual(self.attest(1, facts), "VERIFIED")
+        self.assertEqual(len(facts) + 2, 20)  # the helper adds chain and subject
+        self.assertEqual(self.attest(1, facts), "UNVERIFIED")
+
+    def test_too_many_facts_rejected(self):
+        facts = {f"k{i}": i for i in range(18)}
+        facts["owner_is_zero_address"] = True
+        with self.err("bad_facts"):
+            self.attest(1, facts)
 
     def test_source_must_be_allowlisted_https(self):
         with self.err("domain_not_allowed"):
@@ -614,17 +648,14 @@ class TestAttestedEvidence(Base):
         with self.err("paused"):
             self.attest(1, {"owner_is_zero_address": True})
 
-    def test_mixed_channels_reverification(self):
+    def test_web_check_after_attestation_records_the_first_web_evidence(self):
         self.t = T0 + 10
         self.attest(1, {"owner_is_zero_address": True})
-        h1 = self.claim()["evidence_key"]
         self.t += 4000
         self.set_page("owner_is_zero_address: true plus some padding text")
-        self.verify()
-        # same source URL + same fact => same state hash even though provenance differs
-        self.assertEqual(self.claim()["evidence_key"], h1)
+        self.assertEqual(self.verify(), "VERIFIED")
         self.assertEqual(self.claim()["provenance"], "onchain_web")
-        self.assertEqual(self.history()[0]["action"], "evidence_reconfirmed")
+        self.assertEqual(self.history()[0]["action"], "evidence_recorded")
 
 
 class TestExpiry(Base):

@@ -25,6 +25,7 @@ MAX_PER_SENDER = 200
 MAX_PAGE = 24000
 MAX_QUOTE = 200
 MIN_QUOTE = 8
+WINDOW = 600
 
 CHAINS = ("ethereum", "bsc", "polygon", "arbitrum", "optimism", "base", "avalanche", "solana")
 
@@ -40,11 +41,21 @@ RULES = {
 }
 
 WEIGHTS = {
-  "evidence_contradicts_claim": 60, "verdict_changed_since_previous": 20, "snippet_not_grounded": 15,
+  "asset_not_bound": 15, "evidence_contradicts_claim": 60, "verdict_changed_since_previous": 20, "snippet_not_grounded": 15,
   "absolute_claim_language": 15, "evidence_fact_missing": 10, "evidence_fact_invalid": 10,
   "no_evidence_yet": 10, "evidence_stale": 10,
 }
 FETCH_ERRORS = ("network_error", "http_4xx", "http_5xx", "http_other", "bad_body", "empty_page")
+CHAIN_RE = {
+  "ethereum": re.compile(r"\bethereum\b|(?<![a-z0-9.-])etherscan\.io|\beth mainnet\b", re.I),
+  "bsc": re.compile(r"\bbsc\b|\bbnb (?:smart )?chain\b|\bbinance smart chain\b|\bbscscan\b", re.I),
+  "polygon": re.compile(r"\bpolygon(?:scan)?\b|\bmatic\b", re.I),
+  "arbitrum": re.compile(r"\barbitrum\b|\barbiscan\b", re.I),
+  "optimism": re.compile(r"\boptimism\b|\boptimistic\.etherscan\b|\bop mainnet\b", re.I),
+  "base": re.compile(r"\bbasescan\b|\bbase (?:mainnet|network|chain)\b", re.I),
+  "avalanche": re.compile(r"\bavalanche\b|\bavax\b|\bsnowtrace\b|\bc-chain\b", re.I),
+  "solana": re.compile(r"\bsolana\b|\bsolscan\b", re.I),
+}
 HYPE = re.compile(r"100\s?%|\b(guaranteed|risk[- ]?free|zero[- ]risk|unhackable|rug[- ]?proof)\b", re.I)
 HOST = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$")
 BAD = set("\u200b\u200c\u200d\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069\ufeff\u00ad")
@@ -147,6 +158,7 @@ def _inds(text, reason, prior, verdict):
     out.append("absolute_claim_language")
   name = {"rule_violated": "evidence_contradicts_claim", "fact_missing": "evidence_fact_missing",
       "fact_invalid": "evidence_fact_invalid", "snippet_not_grounded": "snippet_not_grounded",
+      "asset_not_bound": "asset_not_bound",
       "no_evidence": "no_evidence_yet"}.get(reason)
   if name:
     out.append(name)
@@ -171,14 +183,16 @@ def _page_text(body):
   return t[:MAX_PAGE]
 
 def _valid_shape(d):
-  if not isinstance(d, dict) or set(d) != {"fetch_ok", "error", "fact_value", "grounded", "snippet"}:
+  if not isinstance(d, dict) or set(d) != {"fetch_ok", "error", "fact_value", "grounded", "snippet", "bound"}:
     return False
-  ok, er, fv, gr, sn = d["fetch_ok"], d["error"], d["fact_value"], d["grounded"], d["snippet"]
-  if not (isinstance(ok, bool) and isinstance(gr, bool) and isinstance(er, str) and isinstance(fv, str) and isinstance(sn, str)):
+  ok, er, fv, gr, sn, bd = d["fetch_ok"], d["error"], d["fact_value"], d["grounded"], d["snippet"], d["bound"]
+  if not (isinstance(ok, bool) and isinstance(gr, bool) and isinstance(bd, bool) and isinstance(er, str) and isinstance(fv, str) and isinstance(sn, str)):
     return False
   if not ok:
-    return er in FETCH_ERRORS and fv == "" and sn == "" and not gr
+    return er in FETCH_ERRORS and fv == "" and sn == "" and not gr and not bd
   if er != "" or len(sn) > MAX_QUOTE or (fv != "" and _fact(fv) != fv):
+    return False
+  if bd and not gr:
     return False
   return (fv != "" and len(sn) >= MIN_QUOTE) if gr else sn == ""
 
@@ -212,7 +226,23 @@ def _fetch_page(url):
     return False, "empty_page", ""
   return True, "", text
 
-def _extract(ctype, text):
+def _bound(chain, subject, url, text, quote):
+  # Code (not the LLM) decides: the quote must sit near the claim's exact subject, and the
+  # claim's chain, and no other chain, must be named in that region (or in the evidence URL).
+  q = re.search(re.escape(re.sub(r"\s+", " ", quote).strip()), text, re.I)
+  if q is None:
+    return False
+  sub = re.compile(r"(?<![0-9A-Za-z])" + re.escape(subject) + r"(?![0-9A-Za-z])", 0 if chain == "solana" else re.I)
+  for m in sub.finditer(text):
+    if m.start() > q.end() + WINDOW or q.start() > m.end() + WINDOW:
+      continue
+    region = text[max(0, min(m.start(), q.start()) - 120):max(m.end(), q.end()) + 120]
+    seen = set(c for c, rx in CHAIN_RE.items() if rx.search(region) or rx.search(url))
+    if seen == set([chain]):
+      return True
+  return False
+
+def _extract(ctype, text, chain, subject, url):
   key, _op, _exp, desc = RULES[ctype]
   page = text.replace("PAGE>>>", "PAGE> >>").replace("<<<PAGE", "<< <PAGE")
   prompt = (
@@ -224,7 +254,7 @@ def _extract(ctype, text):
     "<<<PAGE\n" + page + "\nPAGE>>>"
   )
   raw = _unlazy(gl.nondet.exec_prompt(prompt))
-  none = {"fact_value": "", "grounded": False, "snippet": ""}
+  none = {"fact_value": "", "grounded": False, "snippet": "", "bound": False}
   a, b = (raw.find("{"), raw.rfind("}")) if isinstance(raw, str) else (-1, -1)
   if a < 0 or b <= a:
     return none
@@ -241,18 +271,19 @@ def _extract(ctype, text):
   if isinstance(quote, str):
     quote = re.sub(r"\s+", " ", quote).strip()[:MAX_QUOTE]
     if len(quote) >= MIN_QUOTE and _norm(quote) in _norm(text):
-      return {"fact_value": value, "grounded": True, "snippet": quote}
-  return {"fact_value": value, "grounded": False, "snippet": ""}
+      return {"fact_value": value, "grounded": True, "snippet": quote,
+          "bound": _bound(chain, subject, url, text, quote)}
+  return {"fact_value": value, "grounded": False, "snippet": "", "bound": False}
 
-def _collect(url, ctype):
+def _collect(url, ctype, chain, subject):
   ok, err, text = _fetch_page(url)
   if not ok:
-    return {"fetch_ok": False, "error": err, "fact_value": "", "grounded": False, "snippet": ""}
-  ex = _extract(ctype, text)
+    return {"fetch_ok": False, "error": err, "fact_value": "", "grounded": False, "snippet": "", "bound": False}
+  ex = _extract(ctype, text, chain, subject, url)
   return {"fetch_ok": True, "error": "", "fact_value": ex["fact_value"],
-      "grounded": ex["grounded"], "snippet": ex["snippet"]}
+      "grounded": ex["grounded"], "snippet": ex["snippet"], "bound": ex["bound"]}
 
-def _check_leader(url, ctype, theirs):
+def _check_leader(url, ctype, chain, subject, theirs):
   if not _valid_shape(theirs):
     return False
   ok, err, text = _fetch_page(url)
@@ -260,8 +291,8 @@ def _check_leader(url, ctype, theirs):
     return (not theirs["fetch_ok"]) and theirs["error"] == err
   if not theirs["fetch_ok"]:
     return False
-  mine = _extract(ctype, text)
-  if theirs["fact_value"] != mine["fact_value"] or theirs["grounded"] != mine["grounded"]:
+  mine = _extract(ctype, text, chain, subject, url)
+  if theirs["fact_value"] != mine["fact_value"] or theirs["grounded"] != mine["grounded"] or theirs["bound"] != mine["bound"]:
     return False
   return not theirs["grounded"] or _norm(theirs["snippet"]) in _norm(text)
 
@@ -343,7 +374,7 @@ class TrustSentinel(gl.contract.Contract):
   def _status(self, c, now):
     v = str(c.verdict)
     return EXPIRED if v in (VERIFIED, FLAGGED) and now >= int(c.expires_at) else v
-  def _record(self, cid, ok, error, value, grounded, snippet, prov, observed, source, invalid, now):
+  def _record(self, cid, ok, error, value, grounded, snippet, prov, observed, source, invalid, now, bound=True):
     c = self.claims[u256(cid)]
     c.last_check = u256(now)
     c.checks = u256(int(c.checks) + 1)
@@ -353,6 +384,8 @@ class TrustSentinel(gl.contract.Contract):
     ctype = str(c.claim_type)
     if value and not grounded:
       verdict, reason, value = UNVERIFIED, "snippet_not_grounded", ""
+    elif value and not bound:
+      verdict, reason, value, snippet = UNVERIFIED, "asset_not_bound", "", ""
     else:
       verdict, reason = _evaluate(ctype, value, invalid)
     prior = str(c.verdict_before_expiry) if str(c.verdict) == EXPIRED else str(c.verdict)
@@ -457,20 +490,22 @@ class TrustSentinel(gl.contract.Contract):
       _fail("cooldown")
     url = str(c.evidence_url)
     ctype = str(c.claim_type)
+    chain = str(c.chain)
+    subj = str(c.subject)
     if not _allowed(_url(url)[0], self.domains):
       _fail("domain_not_allowed")
 
     def leader_fn():
-      return _collect(url, ctype)
+      return _collect(url, ctype, chain, subj)
 
     def validator_fn(res) -> bool:
       if not isinstance(res, gl.vm.Return):
         return False
-      return _check_leader(url, ctype, res.calldata)
+      return _check_leader(url, ctype, chain, subj, res.calldata)
 
     ev = gl.vm.run_nondet(leader_fn, validator_fn)
     return self._record(cid, bool(ev["fetch_ok"]), str(ev["error"]), str(ev["fact_value"]),
-              bool(ev["grounded"]), str(ev["snippet"]), "onchain_web", now, url, False, now)
+              bool(ev["grounded"]), str(ev["snippet"]), "onchain_web", now, url, False, now, bool(ev["bound"]))
   @gl.public.write
   def submit_attested_evidence(self, claim_id: int, facts_json: str, source_url: str, observed_at: int) -> str:
     self._active()
@@ -505,10 +540,20 @@ class TrustSentinel(gl.contract.Contract):
         _text(v, "fact value", 0, 128)
       elif not isinstance(v, (bool, int)):
         _fail("bad_facts")
+    fs = facts.get("subject")
+    try:
+      same = facts.get("chain") == str(c.chain) and isinstance(fs, str) and _subject(str(c.chain), fs) == str(c.subject)
+    except Exception:
+      same = False
+    if not same:
+      _fail("asset_mismatch")
     fkey = RULES[str(c.claim_type)][0]
     value = _fact(facts[fkey]) if fkey in facts else ""
-    return self._record(cid, True, "", value or "", True, "", "attested", observed_at, src,
-              fkey in facts and value is None, now)
+    # Attestations are not authenticated per claim, so they can never set VERIFIED or FLAGGED.
+    # They are recorded in the audit trail only; the claim's verdict is left unchanged.
+    c.observed_at = u256(observed_at)
+    self._log(cid, "attested_evidence_noted", str(c.verdict), "fact=" + fkey + ":" + str(value or "") + ";src=" + src)
+    return str(c.verdict)
   @gl.public.write
   def mark_expired(self, claim_id: int) -> str:
     cid = self._id(claim_id)
