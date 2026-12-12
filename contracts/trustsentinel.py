@@ -56,6 +56,9 @@ CHAIN_RE = {
   "avalanche": re.compile(r"\bavalanche\b|\bavax\b|\bsnowtrace\b|\bc-chain\b", re.I),
   "solana": re.compile(r"\bsolana\b|\bsolscan\b", re.I),
 }
+EVM_ADDR = re.compile(r"(?<![0-9A-Za-z])0x[0-9a-fA-F]{40}(?![0-9A-Za-z])")
+SOL_ADDR = re.compile(r"(?<![0-9A-Za-z])[1-9A-HJ-NP-Za-km-z]{32,44}(?![0-9A-Za-z])")
+SHORT_ADDR = re.compile(r"(?<![0-9A-Za-z])0x[0-9a-fA-F]{3,}(?:\.{2,3}|\u2026|\*{2,})[0-9a-fA-F]{3,}(?![0-9A-Za-z])")
 HYPE = re.compile(r"100\s?%|\b(guaranteed|risk[- ]?free|zero[- ]risk|unhackable|rug[- ]?proof)\b", re.I)
 HOST = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$")
 BAD = set("\u200b\u200c\u200d\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069\ufeff\u00ad")
@@ -226,21 +229,41 @@ def _fetch_page(url):
     return False, "empty_page", ""
   return True, "", text
 
+def _other_address_near(chain, subject, text, a, b):
+  # Any address other than the claim's subject near the quote (any chain format, or an abbreviated one)
+  # makes it unclear which asset the quote is about, so it cannot bind.
+  zone = text[max(0, a - WINDOW):b + WINDOW]
+  for rx in (EVM_ADDR, SOL_ADDR):
+    for tok in rx.findall(zone):
+      if (tok != subject) if chain == "solana" else (tok.lower() != subject.lower()):
+        return True
+  return SHORT_ADDR.search(zone) is not None
+
 def _bound(chain, subject, url, text, quote):
-  # Code (not the LLM) decides: the quote must sit near the claim's exact subject, and the
-  # claim's chain, and no other chain, must be named in that region (or in the evidence URL).
-  q = re.search(re.escape(re.sub(r"\s+", " ", quote).strip()), text, re.I)
-  if q is None:
+  # Code (not the LLM) decides. EVERY occurrence of the quote must (1) sit near the claim's exact subject,
+  # (2) have no other address near it, and (3) have the claim's chain, and no other chain, named
+  # in that region or in the evidence URL.
+  qre = re.compile(re.escape(re.sub(r"\s+", " ", quote).strip()), re.I)
+  spans = [(m.start(), m.end()) for m in qre.finditer(text)]
+  if not spans or len(spans) > 20:
     return False
   sub = re.compile(r"(?<![0-9A-Za-z])" + re.escape(subject) + r"(?![0-9A-Za-z])", 0 if chain == "solana" else re.I)
-  for m in sub.finditer(text):
-    if m.start() > q.end() + WINDOW or q.start() > m.end() + WINDOW:
-      continue
-    region = text[max(0, min(m.start(), q.start()) - 120):max(m.end(), q.end()) + 120]
-    seen = set(c for c, rx in CHAIN_RE.items() if rx.search(region) or rx.search(url))
-    if seen == set([chain]):
-      return True
-  return False
+  subs = [(m.start(), m.end()) for m in sub.finditer(text)]
+  for qa, qb in spans:
+    if _other_address_near(chain, subject, text, qa, qb):
+      return False
+    good = False
+    for s, e in subs:
+      if s > qb + WINDOW or qa > e + WINDOW:
+        continue
+      region = text[max(0, min(s, qa) - 120):max(e, qb) + 120]
+      seen = set(c for c, rx in CHAIN_RE.items() if rx.search(region) or rx.search(url))
+      if seen == set([chain]):
+        good = True
+        break
+    if not good:
+      return False
+  return True
 
 def _extract(ctype, text, chain, subject, url):
   key, _op, _exp, desc = RULES[ctype]

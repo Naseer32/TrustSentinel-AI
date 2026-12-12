@@ -146,6 +146,63 @@ class TestWebEvidenceBinding(Base):
         self.assertEqual(c["status"], "UNVERIFIED")
 
 
+class TestNearbyOtherAddress(Base):
+    # A quote that sits next to another asset's address must not bind to the claim's subject.
+    FILLER = " lorem ipsum" * 120
+
+    def test_quote_beside_both_addresses_is_unverified_for_either_claim(self):
+        body = "Ethereum token " + SUBJ_A + ". Ethereum token " + SUBJ_B + ": " + QUOTE
+        self.assertEqual(self.verify(self.claim(subject=SUBJ_A), body)["status"], "UNVERIFIED")
+        ENV.web.clear()
+        self.assertEqual(self.verify(self.claim(subject=SUBJ_B), body)["status"], "UNVERIFIED")
+
+    def test_quote_about_another_address_just_before_the_subject(self):
+        body = "Ethereum token " + SUBJ_B + " " + QUOTE + " Notes for Ethereum token " + SUBJ_A + ": none."
+        c = self.verify(self.claim(subject=SUBJ_A), body)
+        self.assertEqual(c["status"], "UNVERIFIED")
+        self.assertIn("asset_not_bound", c["indicators"])
+
+    def test_other_address_after_the_quote_also_blocks(self):
+        body = "Ethereum token " + SUBJ_A + ". " + QUOTE + " Also Ethereum token " + SUBJ_B + "."
+        self.assertEqual(self.verify(self.claim(), body)["status"], "UNVERIFIED")
+
+    def test_other_address_far_from_the_quote_is_allowed(self):
+        body = "Ethereum token " + SUBJ_B + "." + self.FILLER + " Ethereum token " + SUBJ_A + ". " + QUOTE
+        self.assertEqual(self.verify(self.claim(), body)["status"], "VERIFIED")
+
+    def test_abbreviated_other_address_blocks(self):
+        for short in ("0xb2b2\u2026b2b2", "0xb2b2...b2b2"):
+            ENV.web.clear()
+            body = "Ethereum token " + SUBJ_A + ". Compare " + short + ". " + QUOTE
+            cid = self.claim(subject="0x" + "a1" * 19 + "%02x" % (len(short) % 200))
+            body = body.replace(SUBJ_A, "0x" + "a1" * 19 + "%02x" % (len(short) % 200))
+            self.assertEqual(self.verify(cid, body)["status"], "UNVERIFIED")
+
+    def test_solana_address_beside_an_evm_claim_blocks(self):
+        body = "Ethereum token " + SUBJ_A + ". Solana token " + SOL + ". " + QUOTE
+        self.assertEqual(self.verify(self.claim(), body)["status"], "UNVERIFIED")
+
+    def test_repeated_quote_near_another_address_is_ambiguous(self):
+        body = ("Ethereum token " + SUBJ_A + ". " + QUOTE + self.FILLER +
+                " Ethereum token " + SUBJ_B + ". " + QUOTE)
+        self.assertEqual(self.verify(self.claim(), body)["status"], "UNVERIFIED")
+
+    def test_repeated_quote_with_an_unanchored_copy_is_unverified(self):
+        body = "Ethereum token " + SUBJ_A + ". " + QUOTE + self.FILLER + " " + QUOTE
+        self.assertEqual(self.verify(self.claim(), body)["status"], "UNVERIFIED")
+
+    def test_subject_repeated_near_the_quote_is_fine(self):
+        body = "Ethereum token " + SUBJ_A + ". " + QUOTE + " Again " + SUBJ_A + " on Ethereum."
+        self.assertEqual(self.verify(self.claim(), body)["status"], "VERIFIED")
+
+    def test_contradicting_quote_beside_another_address_is_not_flagged(self):
+        ENV.llm = llm_found(value="false", quote="Owner is not renounced yet.")
+        cid = self.claim(ctype="ownership_renounced")
+        body = "Ethereum token " + SUBJ_A + ". Ethereum token " + SUBJ_B + ": Owner is not renounced yet."
+        c = self.verify(cid, body)
+        self.assertEqual(c["status"], "UNVERIFIED")
+
+
 class TestAttestedEvidenceBinding(Base):
     def attest(self, cid, facts, sender=COLLECTOR):
         ENV.sender = OWNER

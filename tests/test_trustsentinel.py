@@ -257,7 +257,7 @@ class TestVerifyOnChain(Base):
 
     def test_flagged_when_evidence_contradicts(self):
         self.submit()
-        self.set_page("Report. owner_is_zero_address: false. The owner is 0xdead...beef")
+        self.set_page("Report. owner_is_zero_address: false. The owner is a named person.")
         self.assertEqual(self.verify(), "FLAGGED")
         c = self.claim()
         self.assertIn("evidence_contradicts_claim", c["indicators"])
